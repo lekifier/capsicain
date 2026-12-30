@@ -1,6 +1,7 @@
 #pragma once;
 
 #include "pch.h"
+#include "device_watch.h"
 #include <iostream>
 #include <iomanip>
 #include <chrono>
@@ -207,52 +208,89 @@ void InterceptionSendCurrentKeystroke()
     interception_send(interceptionState.interceptionContext, interceptionState.interceptionDevice, (InterceptionStroke*)&interceptionState.currentIKstroke, 1);
 }
 
-static bool receiveKeyboardStroke()
+static void resetInputConnection()
 {
-    auto& input = interceptionState;
-    if (!input.interceptionContext)
-    {
-        input.interceptionContext = interception_create_context();
-        if (!input.interceptionContext)
-            return false;
-
-        interception_set_filter(input.interceptionContext, interception_is_keyboard, INTERCEPTION_FILTER_KEY_ALL);
-    }
-
-    const auto device = interception_wait(input.interceptionContext);
-    if (!interception_is_keyboard(device))
-        return false;
-
-    InterceptionKeyStroke stroke{};
-    if (interception_receive(input.interceptionContext, device, reinterpret_cast<InterceptionStroke*>(&stroke), 1) != 1)
-        return false;
-
-    // Only advance the history used for tapping and Pause after a successful read.
-    input.previousIKstroke2 = input.previousIKstroke1;
-    input.previousIKstroke1 = input.currentIKstroke;
-    input.currentIKstroke = stroke;
-    input.interceptionDevice = device;
-    return true;
+    if (interceptionState.interceptionContext)
+        interception_destroy_context(interceptionState.interceptionContext);
+    interceptionState = InterceptionState{};
+    modifierState = defaultModifierState;
+    globalState.realEscapeIsDown = false;
+    globalState.lastSentKeyEvent = { SC_NOP, 0 };
 }
 
-static void waitForKeyboardStroke()
+static bool filtersActive(InterceptionContext context)
 {
-    unsigned retryMs = 1000;
-    while (!receiveKeyboardStroke())
+    for (int i = 0; i < INTERCEPTION_MAX_KEYBOARD; ++i)
+        if (interception_get_filter(context, INTERCEPTION_KEYBOARD(i)) == INTERCEPTION_FILTER_KEY_ALL)
+            return true;
+    return false;
+}
+
+static void waitForKeyboardStroke(DeviceWatch& devices)
+{
+    auto& input = interceptionState;
+    auto& context = input.interceptionContext;
+    unsigned retryMs = 250;
+    auto lastProbe = GetTickCount64();
+    bool reported = false;
+    for (;;)
     {
-        // Release the filter before sleeping so we don't hold up keyboard input.
-        if (interceptionState.interceptionContext)
+        if (!context)
         {
-            interception_destroy_context(interceptionState.interceptionContext);
-            interceptionState = InterceptionState{};
+            context = interception_create_context();
+            if (context)
+            {
+                interception_set_filter(context, interception_is_keyboard, INTERCEPTION_FILTER_KEY_ALL);
+                if (!filtersActive(context))
+                    resetInputConnection();
+            }
         }
 
-        if (retryMs == 1000)
-            cout << endl << "Interception unavailable. Check the driver installation. Retrying..." << endl;
+        if (context)
+        {
+            // The DLL returns 0 for both a timeout and a failed wait. Never
+            // advance stroke history on either, or spin on an immediate failure.
+            constexpr DWORD timeout = 1000;
+            const auto start = GetTickCount64();
+            const auto device = interception_wait_with_timeout(context, timeout);
+            if (!device && GetTickCount64() - start >= timeout - 32)
+            {
+                // Missed notifications must not strand a stale context.
+                if (!devices.wait(0) && GetTickCount64() - lastProbe < 60000)
+                    continue;
+                lastProbe = GetTickCount64();
+                if (filtersActive(context))
+                    continue;
+            }
+            else if (interception_is_keyboard(device))
+            {
+                InterceptionKeyStroke stroke{};
+                if (interception_receive(context, device, reinterpret_cast<InterceptionStroke*>(&stroke), 1) == 1)
+                {
+                    input.previousIKstroke2 = input.previousIKstroke1;
+                    input.previousIKstroke1 = input.currentIKstroke;
+                    input.currentIKstroke = stroke;
+                    input.interceptionDevice = device;
+                    return;
+                }
+            }
+            resetInputConnection();
+        }
 
-        Sleep(retryMs);
-        if (retryMs < 4000)
-            retryMs *= 2;
+        if (!reported)
+        {
+            cout << endl << "Interception unavailable. Waiting for devices or driver recovery." << endl;
+            reported = true;
+        }
+        // A device notification can arrive before the driver is ready. Also
+        // retry slowly if the driver recovers without a PnP event.
+        if (devices.wait(retryMs))
+            retryMs = 250;
+        else
+        {
+            const unsigned limit = devices.subscribed() ? 60000 : 4000;
+            retryMs = retryMs * 2 < limit ? retryMs * 2 : limit;
+        }
     }
 }
 
@@ -306,10 +344,10 @@ int main()
 
     raise_process_priority(); //careful: if we spam key events, other processes get no timeslots to process them. Sleep a bit...
 
-    //CORE LOOP
+    DeviceWatch devices;
     while (true)
     {
-        waitForKeyboardStroke();
+        waitForKeyboardStroke(devices);
 
         IFPROF
         {
