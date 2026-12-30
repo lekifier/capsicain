@@ -207,6 +207,55 @@ void InterceptionSendCurrentKeystroke()
     interception_send(interceptionState.interceptionContext, interceptionState.interceptionDevice, (InterceptionStroke*)&interceptionState.currentIKstroke, 1);
 }
 
+static bool receiveKeyboardStroke()
+{
+    auto& input = interceptionState;
+    if (!input.interceptionContext)
+    {
+        input.interceptionContext = interception_create_context();
+        if (!input.interceptionContext)
+            return false;
+
+        interception_set_filter(input.interceptionContext, interception_is_keyboard, INTERCEPTION_FILTER_KEY_ALL);
+    }
+
+    const auto device = interception_wait(input.interceptionContext);
+    if (!interception_is_keyboard(device))
+        return false;
+
+    InterceptionKeyStroke stroke{};
+    if (interception_receive(input.interceptionContext, device, reinterpret_cast<InterceptionStroke*>(&stroke), 1) != 1)
+        return false;
+
+    // Only advance the history used for tapping and Pause after a successful read.
+    input.previousIKstroke2 = input.previousIKstroke1;
+    input.previousIKstroke1 = input.currentIKstroke;
+    input.currentIKstroke = stroke;
+    input.interceptionDevice = device;
+    return true;
+}
+
+static void waitForKeyboardStroke()
+{
+    unsigned retryMs = 1000;
+    while (!receiveKeyboardStroke())
+    {
+        // Release the filter before sleeping so we don't hold up keyboard input.
+        if (interceptionState.interceptionContext)
+        {
+            interception_destroy_context(interceptionState.interceptionContext);
+            interceptionState = InterceptionState{};
+        }
+
+        if (retryMs == 1000)
+            cout << endl << "Interception unavailable. Check the driver installation. Retrying..." << endl;
+
+        Sleep(retryMs);
+        if (retryMs < 4000)
+            retryMs *= 2;
+    }
+}
+
 int main()
 {
     if (!initConsoleWindow())
@@ -257,21 +306,10 @@ int main()
 
     raise_process_priority(); //careful: if we spam key events, other processes get no timeslots to process them. Sleep a bit...
 
-    interceptionState.interceptionContext = interception_create_context();
-    interception_set_filter(interceptionState.interceptionContext, interception_is_keyboard, INTERCEPTION_FILTER_KEY_ALL);
-
     //CORE LOOP
     while (true)
     {
-        //remember previous two keys to detect tapping and Pause sequence
-        //convert with convertIkstroke2VKeyEvent(interceptionState.previousIKstroke1) before using, or you get problems with codes >=0x80
-        interceptionState.previousIKstroke2 = interceptionState.previousIKstroke1;
-        interceptionState.previousIKstroke1 = interceptionState.currentIKstroke;
-
-        //wait for the next key from Interception
-        (interception_receive(interceptionState.interceptionContext,
-            interceptionState.interceptionDevice = interception_wait(interceptionState.interceptionContext),
-            (InterceptionStroke*)&interceptionState.currentIKstroke, 1) > 0);
+        waitForKeyboardStroke();
 
         IFPROF
         {
